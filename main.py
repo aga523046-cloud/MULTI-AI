@@ -1,0 +1,2064 @@
+import os
+import re
+import time
+import asyncio
+import random
+import sqlite3
+import logging
+from datetime import datetime, timezone, timedelta
+
+from telegram import (
+    Update, InlineKeyboardButton, InlineKeyboardMarkup,
+    ChatPermissions, InputMediaPhoto,
+)
+from telegram.ext import (
+    Application, CommandHandler, MessageHandler,
+    CallbackQueryHandler, ContextTypes, filters,
+)
+
+# ==========================================
+# CONFIG
+# ==========================================
+
+TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+OWNER_ID = 7783222972
+
+COOLDOWN = 2 * 60 * 60
+COOLDOWN_VIP = 1 * 60 * 60
+DATABASE = "gardenview.db"
+
+REP_COOLDOWN = 5 * 60
+REP_MAX = 100
+REP_START = 10
+
+MSK = timezone(timedelta(hours=3))
+PREMIUM_PRICE = 550
+PREMIUM_DAYS = 30
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+logger = logging.getLogger(__name__)
+
+# ==========================================
+# DATABASE
+# ==========================================
+
+db = sqlite3.connect(DATABASE, check_same_thread=False)
+db.row_factory = sqlite3.Row
+
+db.execute("""
+CREATE TABLE IF NOT EXISTS users (
+    user_id INTEGER PRIMARY KEY,
+    username TEXT,
+    first_name TEXT,
+    tapes INTEGER DEFAULT 0,
+    toys INTEGER DEFAULT 0,
+    role TEXT DEFAULT 'Участник',
+    last_tapes INTEGER DEFAULT 0,
+    reputation INTEGER DEFAULT 10,
+    last_rep INTEGER DEFAULT 0,
+    warns INTEGER DEFAULT 0,
+    nickname TEXT,
+    pronouns TEXT,
+    bio TEXT,
+    partner_id INTEGER DEFAULT 0,
+    relationship_since INTEGER DEFAULT 0,
+    photo1 TEXT,
+    photo2 TEXT,
+    photo3 TEXT,
+    photo4 TEXT,
+    photo5 TEXT,
+    premium_until INTEGER DEFAULT 0,
+    status TEXT,
+    status_emoji TEXT,
+    farm_boost_until INTEGER DEFAULT 0,
+    farm_x3_until INTEGER DEFAULT 0,
+    msg_counter INTEGER DEFAULT 0,
+    toys_today INTEGER DEFAULT 0,
+    toys_day TEXT,
+    advent_last TEXT
+)
+""")
+
+db.execute("CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT)")
+db.execute("""
+CREATE TABLE IF NOT EXISTS punishments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER, admin_id INTEGER, type TEXT,
+    duration INTEGER, reason TEXT, created_at INTEGER, expires_at INTEGER
+)
+""")
+db.execute("""
+CREATE TABLE IF NOT EXISTS user_statuses (
+    user_id INTEGER, status_name TEXT, status_emoji TEXT,
+    acquired_at INTEGER,
+    PRIMARY KEY (user_id, status_name)
+)
+""")
+db.execute("""
+CREATE TABLE IF NOT EXISTS giveaways (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    creator_id INTEGER, title TEXT, description TEXT, banner_file_id TEXT,
+    button_text TEXT DEFAULT 'УЧАСТВУЮ', button_color TEXT DEFAULT '⚪',
+    end_type TEXT, end_time INTEGER DEFAULT 0, end_count INTEGER DEFAULT 0,
+    entry_type TEXT DEFAULT 'free', ticket_price INTEGER DEFAULT 0,
+    ticket_max INTEGER DEFAULT 0, chat_id INTEGER DEFAULT 0,
+    message_id INTEGER DEFAULT 0, status TEXT DEFAULT 'draft',
+    created_at INTEGER, winner_id INTEGER DEFAULT 0,
+    thread_id INTEGER DEFAULT 0
+)
+""")
+db.execute("""
+CREATE TABLE IF NOT EXISTS giveaway_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    giveaway_id INTEGER, user_id INTEGER, tickets INTEGER DEFAULT 1,
+    created_at INTEGER
+)
+""")
+db.execute("""
+CREATE TABLE IF NOT EXISTS shop_stock (
+    slot INTEGER PRIMARY KEY,
+    status_name TEXT,
+    status_emoji TEXT,
+    price INTEGER,
+    is_limited INTEGER DEFAULT 0,
+    available_until INTEGER DEFAULT 0
+)
+""")
+db.execute("""
+CREATE TABLE IF NOT EXISTS shop_meta (key TEXT PRIMARY KEY, value TEXT)
+""")
+db.execute("""
+CREATE TABLE IF NOT EXISTS giftshop_stock (
+    slot INTEGER PRIMARY KEY,
+    status_name TEXT, status_emoji TEXT, price INTEGER, is_status INTEGER DEFAULT 1
+)
+""")
+db.execute("""
+CREATE TABLE IF NOT EXISTS giftshop_meta (key TEXT PRIMARY KEY, value TEXT)
+""")
+db.commit()
+
+# Миграции
+existing_cols = {row["name"] for row in db.execute("PRAGMA table_info(users)")}
+migrations = {
+    "toys": "INTEGER DEFAULT 0",
+    "reputation": "INTEGER DEFAULT 10",
+    "last_rep": "INTEGER DEFAULT 0",
+    "warns": "INTEGER DEFAULT 0",
+    "nickname": "TEXT",
+    "pronouns": "TEXT",
+    "bio": "TEXT",
+    "partner_id": "INTEGER DEFAULT 0",
+    "relationship_since": "INTEGER DEFAULT 0",
+    "photo1": "TEXT", "photo2": "TEXT", "photo3": "TEXT",
+    "photo4": "TEXT", "photo5": "TEXT",
+    "premium_until": "INTEGER DEFAULT 0",
+    "status": "TEXT", "status_emoji": "TEXT",
+    "farm_boost_until": "INTEGER DEFAULT 0",
+    "farm_x3_until": "INTEGER DEFAULT 0",
+    "msg_counter": "INTEGER DEFAULT 0",
+    "toys_today": "INTEGER DEFAULT 0",
+    "toys_day": "TEXT",
+    "advent_last": "TEXT",
+}
+for col, decl in migrations.items():
+    if col not in existing_cols:
+        db.execute(f"ALTER TABLE users ADD COLUMN {col} {decl}")
+db.commit()
+
+
+def register_user(user):
+    db.execute("""
+        INSERT INTO users (user_id, username, first_name) VALUES (?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+            username = excluded.username, first_name = excluded.first_name
+    """, (user.id, user.username, user.first_name))
+    db.commit()
+
+
+def get_user(user):
+    register_user(user)
+    return db.execute("SELECT * FROM users WHERE user_id = ?", (user.id,)).fetchone()
+
+
+def get_user_by_id(uid):
+    return db.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
+
+
+def display_name(r):
+    if isinstance(r, sqlite3.Row):
+        u, f = r["username"], r["first_name"]
+    else:
+        u, f = r.username, r.first_name
+    return f"@{u}" if u else (f or "тун")
+
+
+def is_admin(uid):
+    return uid == OWNER_ID
+
+
+def is_premium(row) -> bool:
+    return (row["premium_until"] or 0) > int(time.time())
+
+
+# ==========================================
+# HELPERS — время
+# ==========================================
+
+DURATION_RE = re.compile(r"^(\d+)([мчдmhd])$", re.IGNORECASE)
+DURATION_MULT = {"м": 60, "m": 60, "ч": 3600, "h": 3600, "д": 86400, "d": 86400}
+
+
+def parse_duration(text):
+    m = DURATION_RE.match(text.strip())
+    if not m:
+        return None
+    return int(m.group(1)) * DURATION_MULT[m.group(2).lower()]
+
+
+def fmt_duration(seconds):
+    if seconds <= 0:
+        return "0м"
+    d, h, mi = seconds // 86400, (seconds % 86400) // 3600, (seconds % 3600) // 60
+    parts = []
+    if d: parts.append(f"{d}д")
+    if h: parts.append(f"{h}ч")
+    if mi and not d: parts.append(f"{mi}м")
+    return " ".join(parts) or "0м"
+
+
+def fmt_duration_hm(seconds):
+    if seconds < 0: seconds = 0
+    h = seconds // 3600
+    m = (seconds % 3600) // 60
+    return f"{h} ч. {m:02d} мин."
+
+
+def fmt_relationship(seconds):
+    if seconds <= 0: return "0ч"
+    MONTH, DAY, HOUR = 30*86400, 86400, 3600
+    months = seconds // MONTH
+    rem = seconds % MONTH
+    days = rem // DAY
+    rem %= DAY
+    hours = rem // HOUR
+    if months:
+        tail = []
+        if days: tail.append(f"{days}дн")
+        if hours: tail.append(f"{hours}ч")
+        return f"{months} мес, " + " ".join(tail) if tail else f"{months} мес"
+    parts = []
+    if days: parts.append(f"{days}дн")
+    if hours: parts.append(f"{hours}ч")
+    return " ".join(parts) or "0ч"
+
+
+def now_msk():
+    return datetime.now(MSK)
+
+
+# ==========================================
+# RP ACTIONS
+# ==========================================
+
+RP_ACTIONS = {
+    "поцеловать": "поцеловал(а)",
+    "обнять": "обнял(а)",
+    "чмокнуть": "чмокнул(а)",
+    "ударить": "ударил(а)",
+    "убить": "убил(а)",
+    "заняться сексом": "занялся(ась) сексом с",
+    "погладить": "погладил(а)",
+    "лизнуть": "лизнул(а)",
+    "укусить": "укусил(а)",
+    "шлёпнуть": "шлёпнул(а)",
+    "приобнять": "приобнял(а)",
+    "пнуть": "пнул(а)",
+    "пощекотать": "пощекотал(а)",
+    "помахать": "помахал(а) рукой",
+}
+
+
+async def rp_handler(update, context, action):
+    msg = update.effective_message
+    user = update.effective_user
+    register_user(user)
+    target_row = None
+    if msg.reply_to_message and msg.reply_to_message.from_user:
+        tu = msg.reply_to_message.from_user
+        if not tu.is_bot and tu.id != user.id:
+            target_row = get_user(tu)
+    else:
+        text = (msg.text or "").strip()
+        parts = text.split(maxsplit=1)
+        if len(parts) >= 2 and parts[1].strip().startswith("@"):
+            uname = parts[1].strip().lstrip("@").split()[0].lower()
+            row = db.execute("SELECT * FROM users WHERE LOWER(username) = ?", (uname,)).fetchone()
+            if row and row["user_id"] != user.id:
+                target_row = row
+    if not target_row:
+        await msg.reply_text(
+            "❌ Ответь на сообщение участника или укажи @username.\n"
+            f"Пример: {action} @username"
+        )
+        return
+    await msg.reply_text(f"{display_name(user)} {RP_ACTIONS[action]} {display_name(target_row)}")
+
+
+# ==========================================
+# STATUS CATALOG
+# ==========================================
+
+# (name, emoji, price, is_limited)
+STATUS_CATALOG = [
+    ("ЗВЕЗДНАЯ КОМАНДА", "💫", 0, False),      # только админ
+    ("ТЕЛЕШОУ!", "📺", 125, False),
+    ("РАДУГА-ТАЙМ", "🌈", 600, True),
+    ("ЗАЖИГАТЕЛЬ", "🔥", 125, False),
+    ("ДЕНДИ-ЛЕПЕСТОК", "🌸", 125, False),
+    ("ФЛАТТЕР-ШАЙ", "🦋", 125, False),
+    ("ТРЕВОЖНЫЙ ЗНАК", "🚨", 125, False),
+    ("ПОКОРИТЕЛЬ БЛЭКАУТОВ", "🕯️", 125, False),
+    ("САМА НЕЖНОСТЬ", "🎀", 125, False),
+    # Праздничные
+    ("БЕЗДЕЛУШКА", "🪆", 0, False),
+    ("ИСПОРЧЕННЫЙ ПОДАРОК", "💣", 0, False),
+    ("ИДЕАЛЬНОЕ РОЖДЕСТВО", "🎄", 0, False),
+    ("НОВЫЙ 2027", "❄️", 0, False),
+    # Подарочные
+    ("ПРЕДСКАЗАТЕЛЬ", "🥠", 25, False),
+    ("ИМБИРНАЯ ПЕЧЕНЬКА", "🍪", 50, False),
+    ("ЛЕДОВИТЫЙ", "🧊", 50, False),
+    ("ТУСОВЩИК", "🎊", 50, False),
+]
+STATUS_BY_NAME = {s[0]: s for s in STATUS_CATALOG}
+RAINBOW_DEADLINE = int(datetime(2026, 12, 10, 9, 0, tzinfo=MSK).timestamp())
+
+
+def user_owns_status(uid, name) -> bool:
+    return db.execute(
+        "SELECT 1 FROM user_statuses WHERE user_id = ? AND status_name = ?",
+        (uid, name),
+    ).fetchone() is not None
+
+
+def grant_status(uid, name):
+    s = STATUS_BY_NAME.get(name)
+    if not s: return False
+    db.execute(
+        "INSERT OR IGNORE INTO user_statuses (user_id, status_name, status_emoji, acquired_at) "
+        "VALUES (?, ?, ?, ?)",
+        (uid, name, s[1], int(time.time())),
+    )
+    db.commit()
+    return True
+
+
+def set_active_status(uid, name):
+    s = STATUS_BY_NAME.get(name)
+    if not s: return False
+    db.execute("UPDATE users SET status = ?, status_emoji = ? WHERE user_id = ?",
+               (name, s[1], uid))
+    db.commit()
+    return True
+
+
+def clear_active_status(uid):
+    db.execute("UPDATE users SET status = NULL, status_emoji = NULL WHERE user_id = ?", (uid,))
+    db.commit()
+
+
+# ==========================================
+# START
+# ==========================================
+
+async def start(update, context):
+    user = update.effective_user
+    register_user(user)
+    args = context.args or []
+    if args and args[0].lower() in ("edit", "edit_profile", "профиль"):
+        await update.effective_message.reply_text(
+            "✏️ Редактирование профиля\n\nВыбери, что хочешь изменить.",
+            reply_markup=edit_menu_kb(),
+        )
+        return
+    await update.effective_message.reply_text(
+        f"🌼 Привет, {user.first_name}!\n\n"
+        "Я Дэнди, рад видеть тебя в Gardenview Roleplay!\n\n"
+        "📜 правила\n"
+        "🎞️ ферма / фарм — кассеты\n"
+        "👤 мой профиль — свой профиль\n"
+        "👤 профиль @username — чужой профиль\n"
+        "👤 профиль (ответом) — чужой профиль\n"
+        "✏️ редактировать профиль — ЛС\n"
+        "💐 отношения / 💔 развод\n"
+        "⭐ +реп (ответом)\n"
+        "🛒 магазин / shop\n"
+        "🎁 ивент / giftshop\n"
+        "📅 адвент / advent\n\n"
+        "Удачного пребывания в Gardenview!"
+    )
+
+
+# ==========================================
+# WELCOME / RULES
+# ==========================================
+
+async def welcome(update, context):
+    for m in update.message.new_chat_members:
+        if m.is_bot: continue
+        register_user(m)
+        await update.message.reply_text(
+            f"🌼 Новый посетитель Gardenview!\n\nПривет, {m.first_name}!\n"
+            "Я Дэнди, добро пожаловать в мой сад!\n\n📜 правила"
+        )
+
+
+async def rules(update, context):
+    r = db.execute("SELECT value FROM settings WHERE name='rules'").fetchone()
+    if not r:
+        await update.effective_message.reply_text("📜 Правила пока не установлены.")
+        return
+    await update.effective_message.reply_text(f"🌼 GARDENVIEW ROLEPLAY\n📜 Правила\n\n{r['value']}")
+
+
+async def setrules(update, context):
+    if update.effective_user.id != OWNER_ID: return
+    if update.effective_chat.type != "private":
+        await update.effective_message.reply_text("❌ Только в ЛС.")
+        return
+    parts = (update.effective_message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await update.effective_message.reply_text("Использование:\nsetrules Текст")
+        return
+    db.execute(
+        "INSERT INTO settings (name,value) VALUES ('rules',?) "
+        "ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+        (parts[1].strip(),),
+    )
+    db.commit()
+    await update.effective_message.reply_text("🌼 Правила обновлены!")
+
+
+# ==========================================
+# TAPES (ФЕРМА)
+# ==========================================
+
+async def tapes(update, context):
+    user = update.effective_user
+    data = get_user(user)
+    now = int(time.time())
+
+    premium = is_premium(data)
+    base_cd = COOLDOWN_VIP if premium else COOLDOWN
+    if (data["farm_boost_until"] or 0) > now:
+        base_cd = 1800 if premium else 3600
+
+    remaining = base_cd - (now - (data["last_tapes"] or 0))
+    if remaining > 0:
+        await update.effective_message.reply_text(
+            f"🎞️ Ты уже собирал ферму!\n\n"
+            f"⏳ Следующий сбор через {fmt_duration_hm(remaining)}."
+        )
+        return
+
+    base = random.randint(20, 32)
+    if (data["farm_x3_until"] or 0) > now:
+        base *= 3
+
+    vip_bonus = 0
+    if premium:
+        vip_bonus = int(base * 0.10)
+
+    total = base + vip_bonus
+    rep_gain = random.randint(1, 3)
+    new_rep = min(REP_MAX, (data["reputation"] or 0) + rep_gain)
+
+    db.execute(
+        "UPDATE users SET tapes = tapes + ?, last_tapes = ?, reputation = ? WHERE user_id = ?",
+        (total, now, new_rep, user.id),
+    )
+    db.commit()
+
+    if premium:
+        text = (
+            f"📺 УСПЕШНО! Получено {base} 🎞️ кассет + 🎞️🌟 {vip_bonus} кассет (VIP множитель)\n"
+            f"🌟 Заработано {rep_gain} репутации за ферму!\n\n"
+            f"ИТОГО: {total} 🎞️\n\n"
+            f"⏳ Следующий сбор будет доступен через {fmt_duration_hm(base_cd)}."
+        )
+    else:
+        text = (
+            f"📺 УСПЕШНО! Получено {total} 🎞️ кассет\n"
+            f"🌟 Заработано {rep_gain} репутации за ферму!\n\n"
+            f"⏳ Следующий сбор будет доступен через {fmt_duration_hm(base_cd)}."
+        )
+    await update.effective_message.reply_text(text)
+
+
+# ==========================================
+# PROFILE
+# ==========================================
+
+def get_profile_photos(row):
+    photos = []
+    for col in ("photo1", "photo2", "photo3", "photo4", "photo5"):
+        v = row[col] if col in row.keys() else None
+        if v: photos.append(v)
+    return photos
+
+
+def build_profile_text(row):
+    uname = display_name(row)
+    nick = row["nickname"]
+    pron = row["pronouns"]
+    bio = row["bio"]
+
+    lines = ["🌼 GARDENVIEW | Личный кабинет", ""]
+    if nick:
+        lines.append(f"👤 {nick} ({uname})")
+    else:
+        lines.append(f"👤 {uname}")
+
+    if row["status"] and row["status_emoji"]:
+        lines.append(f"{row['status_emoji']} {row['status']}")
+
+    if is_premium(row):
+        lines.append("🌟 VIP ПОЛЬЗОВАТЕЛЬ")
+    if pron:
+        lines.append(f"🏳️ Местоимения: {pron}")
+    if bio:
+        lines.append(f"📝 {bio}")
+
+    lines.append("")
+    lines.append(f"🎞️ Кассеты: {row['tapes']}")
+    lines.append(f"🔴 Игрушки: {row['toys'] or 0}")
+    lines.append(f"⭐ Репутация: {row['reputation']}/{REP_MAX}")
+    lines.append(f"⚠️ Варны: {row['warns']}/3")
+    lines.append(f"📺 Роль: {row['role']}")
+
+    if is_premium(row):
+        left = (row["premium_until"] or 0) - int(time.time())
+        lines.append(f"💎 Premium до: {datetime.fromtimestamp(row['premium_until'], MSK).strftime('%d.%m.%Y %H:%M')} (осталось {fmt_duration(left)})")
+
+    if row["partner_id"]:
+        p = get_user_by_id(row["partner_id"])
+        if p:
+            since = row["relationship_since"] or 0
+            delta = max(0, int(time.time()) - since) if since else 0
+            lines.append(f"💐 в отношениях с {display_name(p)} уже {fmt_relationship(delta)}")
+
+    return "\n".join(lines)
+
+
+def profile_keyboard(row, requester_id, in_group):
+    if row["user_id"] != requester_id:
+        return None
+    if in_group:
+        bu = get_bot_username()
+        if bu:
+            return InlineKeyboardMarkup([[InlineKeyboardButton("✏️ Редактировать профиль",
+                url=f"https://t.me/{bu}?start=edit")]])
+        return None
+    return InlineKeyboardMarkup([[InlineKeyboardButton("✏️ Редактировать профиль", callback_data="edit_menu")]])
+
+
+async def send_profile(update, target_row):
+    text = build_profile_text(target_row)
+    in_group = update.effective_chat.type != "private"
+    kb = profile_keyboard(target_row, update.effective_user.id, in_group)
+    photos = get_profile_photos(target_row)
+
+    if photos:
+        try:
+            if len(photos) == 1:
+                await update.effective_message.reply_photo(
+                    photo=photos[0], caption=text, reply_markup=kb
+                )
+            else:
+                media = [InputMediaPhoto(media=photos[0], caption=text)]
+                for p in photos[1:]:
+                    media.append(InputMediaPhoto(media=p))
+                await update.effective_message.reply_media_group(media=media)
+                if kb:
+                    await update.effective_message.reply_text("✏️", reply_markup=kb)
+            return
+        except Exception as e:
+            logger.warning(f"profile photo error: {e}")
+
+    await update.effective_message.reply_text(text, reply_markup=kb)
+
+
+async def my_profile(update, context):
+    user = update.effective_user
+    data = get_user(user)
+    await send_profile(update, data)
+
+
+async def profile_cmd(update, context):
+    msg = update.effective_message
+    user = update.effective_user
+    register_user(user)
+    text = (msg.text or "").strip()
+
+    parts = text.split(maxsplit=1)
+    if len(parts) >= 2 and parts[1].strip().startswith("@"):
+        uname = parts[1].strip().lstrip("@").lower()
+        target = db.execute("SELECT * FROM users WHERE LOWER(username)=?", (uname,)).fetchone()
+        if not target:
+            await msg.reply_text("❌ Пользователь не найден.")
+            return
+        await send_profile(update, target)
+        return
+
+    if msg.reply_to_message and msg.reply_to_message.from_user:
+        tu = msg.reply_to_message.from_user
+        if tu.is_bot:
+            await msg.reply_text("❌ Нельзя смотреть профиль бота.")
+            return
+        if tu.id == user.id:
+            await send_profile(update, get_user(user))
+            return
+        await send_profile(update, get_user(tu))
+        return
+
+    await msg.reply_text("❌ Укажи @username или отправь это сообщение ответом!")
+
+
+# ==========================================
+# SET ROLE
+# ==========================================
+
+async def setrole(update, context):
+    if not is_admin(update.effective_user.id): return
+    msg = update.effective_message
+    text = (msg.text or msg.caption or "").strip()
+    lower = text.lower()
+
+    if msg.reply_to_message and msg.reply_to_message.from_user:
+        tu = msg.reply_to_message.from_user
+        if tu.is_bot: return
+        parts = text.split(maxsplit=1)
+        if len(parts) < 2 or not parts[1].strip():
+            await msg.reply_text("Использование (ответом):\nРоль РОЛЬ")
+            return
+        role = parts[1].strip()
+        register_user(tu)
+        db.execute("UPDATE users SET role=? WHERE user_id=?", (role, tu.id))
+        db.commit()
+        await msg.reply_text(f"📺 Роль {display_name(tu)}: {role}")
+        return
+
+    if lower.startswith("/setrole"):
+        args = text.split()[1:]
+        if len(args) >= 2:
+            uname = args[0].lstrip("@").lower()
+            role = " ".join(args[1:])
+            t = db.execute("SELECT user_id FROM users WHERE LOWER(username)=?", (uname,)).fetchone()
+            if not t:
+                await msg.reply_text("❌ Пользователь не найден.")
+                return
+            db.execute("UPDATE users SET role=? WHERE user_id=?", (role, t["user_id"]))
+            db.commit()
+            await msg.reply_text(f"📺 Роль @{uname}: {role}")
+            return
+    await msg.reply_text("Использование:\n• Ответом: Роль РОЛЬ\n• /setrole @username РОЛЬ")
+
+
+# ==========================================
+# GIVE ADM STATUS
+# ==========================================
+
+async def give_adm_status(update, context):
+    if not is_admin(update.effective_user.id): return
+    msg = update.effective_message
+    target = None
+    if msg.reply_to_message and msg.reply_to_message.from_user:
+        target = msg.reply_to_message.from_user
+    else:
+        args = (msg.text or "").split()[1:]
+        if args and args[0].startswith("@"):
+            uname = args[0].lstrip("@").lower()
+            row = db.execute("SELECT * FROM users WHERE LOWER(username)=?", (uname,)).fetchone()
+            if row:
+                target = type("U", (), {"id": row["user_id"]})()
+    if not target:
+        await msg.reply_text("Использование: /GiveAdmStatus @username\nили ответом на сообщение.")
+        return
+    grant_status(target.id, "ЗВЕЗДНАЯ КОМАНДА")
+    set_active_status(target.id, "ЗВЕЗДНАЯ КОМАНДА")
+    tr = get_user_by_id(target.id)
+    await msg.reply_text(f"💫 Статус ЗВЕЗДНАЯ КОМАНДА выдан {display_name(tr) if tr else target.id}!")
+
+
+# ==========================================
+# REPUTATION
+# ==========================================
+
+async def reputation(update, context):
+    msg = update.effective_message
+    sender = update.effective_user
+    register_user(sender)
+    if not msg.reply_to_message or not msg.reply_to_message.from_user:
+        await msg.reply_text("⭐ Ответь «+реп» на сообщение другого участника.")
+        return
+    tu = msg.reply_to_message.from_user
+    if tu.is_bot: return
+    if tu.id == sender.id:
+        await msg.reply_text("❌ Нельзя себе.")
+        return
+    tr = get_user(tu)
+    sr = get_user(sender)
+    now = int(time.time())
+    rem = REP_COOLDOWN - (now - (sr["last_rep"] or 0))
+    if rem > 0:
+        await msg.reply_text(f"⏳ Следующий +реп через {fmt_duration(rem)}.")
+        return
+    new_rep = min(REP_MAX, (tr["reputation"] or 0) + 1)
+    db.execute("UPDATE users SET reputation=? WHERE user_id=?", (new_rep, tu.id))
+    db.execute("UPDATE users SET last_rep=? WHERE user_id=?", (now, sender.id))
+    db.commit()
+    await msg.reply_text(f"⭐ {display_name(tu)}: +1 реп ({new_rep}/{REP_MAX})")
+
+
+# ==========================================
+# RELATIONSHIPS
+# ==========================================
+
+async def relationships(update, context):
+    msg = update.effective_message
+    sender = update.effective_user
+    sr = get_user(sender)
+    if not msg.reply_to_message or not msg.reply_to_message.from_user:
+        await msg.reply_text("💐 Ответь «отношения» на сообщение участника.")
+        return
+    tu = msg.reply_to_message.from_user
+    if tu.is_bot or tu.id == sender.id:
+        await msg.reply_text("❌ Нельзя.")
+        return
+    tr = get_user(tu)
+    if sr["partner_id"]:
+        await msg.reply_text("❌ Ты уже в отношениях.")
+        return
+    if tr["partner_id"]:
+        await msg.reply_text(f"❌ {display_name(tu)} уже в отношениях.")
+        return
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Да", callback_data=f"rel_yes:{sender.id}:{tu.id}"),
+        InlineKeyboardButton("❌ Нет", callback_data=f"rel_no:{sender.id}:{tu.id}"),
+    ]])
+    await msg.reply_text(
+        f"💐 {display_name(sender)} предлагает отношения {display_name(tu)}!\n\n"
+        f"{display_name(tu)}, согласен(на)?", reply_markup=kb,
+    )
+
+
+async def relationship_callback(update, context):
+    q = update.callback_query
+    data = q.data or ""
+    try:
+        parts = data.split(":")
+        if len(parts) != 3: return await q.answer()
+        kind, pid, tid = parts[0], int(parts[1]), int(parts[2])
+    except (ValueError, IndexError):
+        return await q.answer("Ошибка.", show_alert=True)
+    if q.from_user.id != tid:
+        return await q.answer("Не для тебя.", show_alert=True)
+    proposer = get_user_by_id(pid)
+    target = get_user_by_id(tid)
+    if not proposer or not target:
+        return await q.answer("Не найдено.", show_alert=True)
+
+    if kind == "rel_yes":
+        if proposer["partner_id"] or target["partner_id"]:
+            await q.edit_message_text("❌ Кто-то уже в отношениях.")
+            return await q.answer()
+        now = int(time.time())
+        db.execute("UPDATE users SET partner_id=?, relationship_since=? WHERE user_id=?", (tid, now, pid))
+        db.execute("UPDATE users SET partner_id=?, relationship_since=? WHERE user_id=?", (pid, now, tid))
+        db.commit()
+        await q.edit_message_text(f"💐 {display_name(proposer)} и {display_name(target)} вместе! 🎉")
+        await q.answer("Принято!")
+    else:
+        await q.edit_message_text("💔 Отклонено.")
+        await q.answer("Ок")
+
+
+async def breakup(update, context):
+    msg = update.effective_message
+    user = update.effective_user
+    ur = get_user(user)
+    if not ur["partner_id"]:
+        await msg.reply_text("💔 Ты не в отношениях.")
+        return
+    partner = get_user_by_id(ur["partner_id"])
+    since = ur["relationship_since"] or 0
+    delta = max(0, int(time.time()) - since) if since else 0
+    timer = fmt_relationship(delta) if since else "0ч"
+    db.execute("UPDATE users SET partner_id=0, relationship_since=0 WHERE user_id=?", (user.id,))
+    if partner:
+        db.execute("UPDATE users SET partner_id=0, relationship_since=0 WHERE user_id=?", (partner["user_id"],))
+    db.commit()
+    if partner:
+        await msg.reply_text(f"💔 {display_name(user)} и {display_name(partner)} расстались.\n💐 Длилось: {timer}")
+    else:
+        await msg.reply_text("💔 Отношения завершены.")
+
+
+# ==========================================
+# EDIT PROFILE
+# ==========================================
+
+EDIT_FIELDS = {"nickname": "прозвище", "pronouns": "местоимения", "bio": "описание"}
+BOT_USERNAME_CACHE = {"username": None}
+
+
+def get_bot_username():
+    return BOT_USERNAME_CACHE["username"]
+
+
+async def cache_bot_username(app):
+    me = await app.bot.get_me()
+    BOT_USERNAME_CACHE["username"] = me.username
+
+
+def edit_menu_kb():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🏷️ Прозвище", callback_data="edit:nickname")],
+        [InlineKeyboardButton("🏳️ Местоимения", callback_data="edit:pronouns")],
+        [InlineKeyboardButton("📝 Описание", callback_data="edit:bio")],
+        [InlineKeyboardButton("🖼️ Добавить фото", callback_data="edit:photo")],
+        [InlineKeyboardButton("🗑️ Удалить фото", callback_data="edit:delfoto")],
+        [InlineKeyboardButton("💎 Купить Premium", callback_data="edit:premium")],
+        [InlineKeyboardButton("❌ Закрыть", callback_data="edit:close")],
+    ])
+
+
+async def edit_profile_command(update, context):
+    user = update.effective_user
+    register_user(user)
+    msg = update.effective_message
+    if update.effective_chat.type != "private":
+        bu = get_bot_username()
+        if bu:
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("✏️ Перейти в ЛС", url=f"https://t.me/{bu}?start=edit")]])
+            await msg.reply_text("✏️ Начни редактировать профиль в личных сообщениях!", reply_markup=kb)
+        else:
+            await msg.reply_text("✏️ Начни редактировать профиль в личных сообщениях с ботом!")
+        return
+    await msg.reply_text(
+        "✏️ Редактирование профиля\n\nВыбери действие:",
+        reply_markup=edit_menu_kb(),
+    )
+
+
+async def edit_callback(update, context):
+    q = update.callback_query
+    data = q.data or ""
+
+    if data == "edit_menu":
+        await q.message.reply_text("✏️ Редактирование профиля", reply_markup=edit_menu_kb())
+        return await q.answer()
+
+    if not data.startswith("edit:"):
+        return await q.answer()
+
+    if q.message.chat.type != "private":
+        bu = get_bot_username()
+        await q.answer("Только в ЛС!", show_alert=True)
+        if bu:
+            try:
+                kb = InlineKeyboardMarkup([[InlineKeyboardButton("✏️ Перейти в ЛС", url=f"https://t.me/{bu}?start=edit")]])
+                await q.message.reply_text("✏️ Начни редактировать профиль в личных сообщениях!", reply_markup=kb)
+            except Exception: pass
+        return
+
+    action = data.split(":", 1)[1]
+
+    if action == "delfoto":
+        row = get_user_by_id(q.from_user.id)
+        if not row: return await q.answer("Профиль не найден.", show_alert=True)
+        slots = [(i, f"photo{i}") for i in range(1, 6) if row[f"photo{i}"]]
+        if not slots: return await q.answer("Нет фото.", show_alert=True)
+        btns = [[InlineKeyboardButton(f"Удалить фото {i}", callback_data=f"edit:delfoto:{i}")] for i, _ in slots]
+        btns.append([InlineKeyboardButton("↩️ Назад", callback_data="edit_menu")])
+        await q.message.reply_text("🗑️ Какое фото удалить?", reply_markup=InlineKeyboardMarkup(btns))
+        return await q.answer()
+
+    if action.startswith("delfoto:"):
+        try: slot = int(action.split(":", 1)[1])
+        except: return await q.answer("Ошибка.", show_alert=True)
+        if slot not in range(1, 6): return await q.answer("Ошибка.", show_alert=True)
+        db.execute(f"UPDATE users SET photo{slot}=NULL WHERE user_id=?", (q.from_user.id,))
+        db.commit()
+        await q.answer(f"Фото {slot} удалено!")
+        try: await q.message.edit_text(f"✅ Фото {slot} удалено.")
+        except: pass
+        return
+
+    if action == "premium":
+        row = get_user_by_id(q.from_user.id)
+        if is_premium(row):
+            await q.answer("✅ У тебя уже есть Premium!", show_alert=True)
+            return
+        if (row["tapes"] or 0) < PREMIUM_PRICE:
+            await q.answer(f"❌ Нужно {PREMIUM_PRICE} кассет.", show_alert=True)
+            return
+        kb = InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ Купить", callback_data="edit:premium_yes"),
+            InlineKeyboardButton("❌ Отмена", callback_data="edit:premium_no"),
+        ]])
+        await q.message.reply_text(
+            f"💎 DANDY PREMIUM\n\n"
+            f"Стоимость: {PREMIUM_PRICE} кассет на {PREMIUM_DAYS} дней.\n\n"
+            f"Что даёт:\n"
+            f"• До 5 фото в профиле\n"
+            f"• 🌟 VIP ПОЛЬЗОВАТЕЛЬ\n"
+            f"• +25 репутации сразу\n"
+            f"• Ферма раз в 1 час вместо 2\n"
+            f"• +10% кассет с фермы\n\n"
+            f"Купить?", reply_markup=kb,
+        )
+        return await q.answer()
+
+    if action == "premium_yes":
+        row = get_user_by_id(q.from_user.id)
+        if is_premium(row):
+            return await q.answer("Уже есть.", show_alert=True)
+        if (row["tapes"] or 0) < PREMIUM_PRICE:
+            return await q.answer("Недостаточно кассет.", show_alert=True)
+        until = int(time.time()) + PREMIUM_DAYS * 86400
+        new_rep = min(REP_MAX, (row["reputation"] or 0) + 25)
+        db.execute(
+            "UPDATE users SET tapes=tapes-?, premium_until=?, reputation=? WHERE user_id=?",
+            (PREMIUM_PRICE, until, new_rep, q.from_user.id),
+        )
+        db.commit()
+        try: await q.message.edit_text(f"✅ Premium активирован!\n💎 До: {datetime.fromtimestamp(until, MSK).strftime('%d.%m.%Y %H:%M')}\n🌟 +25 репутации!")
+        except: pass
+        return await q.answer("Куплено!")
+
+    if action == "premium_no":
+        try: await q.message.edit_text("❌ Покупка отменена.")
+        except: pass
+        return await q.answer()
+
+    if action == "close":
+        try: await q.message.delete()
+        except: pass
+        return await q.answer()
+
+    if action == "photo":
+        context.user_data["awaiting_photo"] = True
+        context.user_data["editing_field"] = None
+        await q.answer()
+        row = get_user_by_id(q.from_user.id)
+        limit = 5 if is_premium(row) else 3
+        await q.message.reply_text(f"🖼️ Отправь изображение (до {limit} в профиле).")
+        return
+
+    if action in EDIT_FIELDS:
+        context.user_data["editing_field"] = action
+        context.user_data["awaiting_photo"] = False
+        await q.answer()
+        await q.message.reply_text(
+            f"✏️ Новое значение «{EDIT_FIELDS[action]}».\nДля очистки: «-»."
+        )
+        return
+
+    await q.answer()
+
+
+async def edit_text_input(update, context):
+    field = context.user_data.get("editing_field")
+    if not field: return False
+    if update.effective_chat.type != "private":
+        context.user_data["editing_field"] = None
+        return False
+    text = (update.effective_message.text or "").strip()
+    if not text: return False
+    value = None if text == "-" else text[:200]
+    db.execute(f"UPDATE users SET {field}=? WHERE user_id=?", (value, update.effective_user.id))
+    db.commit()
+    context.user_data["editing_field"] = None
+    await update.effective_message.reply_text(f"✅ «{EDIT_FIELDS[field]}» обновлено!")
+    return True
+
+
+async def edit_photo_input(update, context):
+    if not context.user_data.get("awaiting_photo"): return
+    if update.effective_chat.type != "private":
+        context.user_data["awaiting_photo"] = False
+        return
+    msg = update.effective_message
+    if not msg.photo: return
+    file_id = msg.photo[-1].file_id
+    row = get_user_by_id(update.effective_user.id)
+    if not row:
+        register_user(update.effective_user)
+        row = get_user_by_id(update.effective_user.id)
+    limit = 5 if is_premium(row) else 3
+    photos = [row[f"photo{i}"] for i in range(1, 6) if row[f"photo{i}"]]
+    photos.append(file_id)
+    if len(photos) > limit:
+        photos = photos[-limit:]
+    while len(photos) < 5:
+        photos.append(None)
+    db.execute(
+        "UPDATE users SET photo1=?, photo2=?, photo3=?, photo4=?, photo5=? WHERE user_id=?",
+        (photos[0], photos[1], photos[2], photos[3], photos[4], update.effective_user.id),
+    )
+    db.commit()
+    context.user_data["awaiting_photo"] = False
+    await msg.reply_text(f"✅ Фото добавлено! (всего {sum(1 for p in photos if p)}/{limit})")
+
+
+# ==========================================
+# PUNISHMENTS
+# ==========================================
+
+PUNISHMENT_KEYWORDS = {"бан", "мут", "кик", "варн"}
+PUNISHMENT_MAP = {"бан": "ban", "мут": "mute", "кик": "kick", "варн": "warn"}
+
+
+async def punishment_handler(update, context):
+    msg = update.effective_message
+    sender = update.effective_user
+    if not is_admin(sender.id): return
+    text = (msg.text or msg.caption or "").strip()
+    if not text: return
+    first = text.split()[0].lower()
+    if first not in PUNISHMENT_KEYWORDS: return
+    if not msg.reply_to_message or not msg.reply_to_message.from_user:
+        await msg.reply_text("❌ Ответом на сообщение.\nФормат: бан/мут/кик/варн 3м [причина]")
+        return
+    tu = msg.reply_to_message.from_user
+    if tu.is_bot: return
+    register_user(tu)
+    tr = get_user(tu)
+    parts = text.split(maxsplit=2)
+    action = PUNISHMENT_MAP[parts[0].lower()]
+    duration, reason = 0, None
+    if action != "kick":
+        if len(parts) < 2:
+            await msg.reply_text(f"❌ {parts[0]} 3м/ч/д [причина]")
+            return
+        duration = parse_duration(parts[1])
+        if duration is None:
+            await msg.reply_text("❌ Формат: 3м, 2ч, 1д")
+            return
+        if len(parts) >= 3 and parts[2].strip():
+            reason = parts[2].strip()
+    else:
+        if len(parts) >= 2:
+            reason = " ".join(parts[1:]).strip()
+    now = int(time.time())
+    expires_at = now + duration if duration else 0
+
+    if action == "warn":
+        nw = (tr["warns"] or 0) + 1
+        if nw >= 3:
+            nw = 0
+            nr = max(0, (tr["reputation"] or 0) - 25)
+            db.execute("UPDATE users SET warns=?, reputation=? WHERE user_id=?", (nw, nr, tu.id))
+            db.commit()
+            await msg.reply_text(f"⚠️ 3-й варн! {display_name(tu)}: репутация -25 (теперь {nr}/{REP_MAX}).")
+        else:
+            db.execute("UPDATE users SET warns=? WHERE user_id=?", (nw, tu.id))
+            db.commit()
+            await msg.reply_text(f"⚠️ Варн для {display_name(tu)} ({nw}/3).")
+        db.execute(
+            "INSERT INTO punishments (user_id,admin_id,type,duration,reason,created_at,expires_at) VALUES (?,?,?,?,?,?,?)",
+            (tu.id, sender.id, action, duration, reason, now, expires_at),
+        )
+        db.commit()
+        return
+
+    db.execute(
+        "INSERT INTO punishments (user_id,admin_id,type,duration,reason,created_at,expires_at) VALUES (?,?,?,?,?,?,?)",
+        (tu.id, sender.id, action, duration, reason, now, expires_at),
+    )
+    db.commit()
+    label = {"ban": "🔨 Бан", "mute": "🔇 Мут", "kick": "👢 Кик"}[action]
+    reason_text = f"\n📝 Причина: {reason}" if reason else ""
+    duration_text = f"\n⏳ Срок: {fmt_duration(duration)}" if duration else ""
+    try:
+        if action == "kick":
+            await update.effective_chat.ban_member(tu.id)
+            await update.effective_chat.unban_member(tu.id)
+        elif action == "ban":
+            await update.effective_chat.ban_member(tu.id)
+        elif action == "mute":
+            await update.effective_chat.restrict_member(
+                tu.id, permissions=ChatPermissions(can_send_messages=False),
+                until_date=expires_at,
+            )
+    except Exception as e:
+        logger.warning(f"punish error: {e}")
+        await msg.reply_text("⚠️ Не удалось применить (нет прав?). Запись сохранена.")
+        return
+    await msg.reply_text(f"{label} для {display_name(tu)}{duration_text}{reason_text}")
+
+
+# ==========================================
+# SHOP
+# ==========================================
+
+SHOP_SLOTS = 3
+SHOP_ROTATION_SEC = 24 * 3600
+
+
+def shop_meta_get(key):
+    r = db.execute("SELECT value FROM shop_meta WHERE key=?", (key,)).fetchone()
+    return r["value"] if r else None
+
+
+def shop_meta_set(key, value):
+    db.execute("INSERT INTO shop_meta (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
+    db.commit()
+
+
+def shop_rotate_if_needed():
+    now = int(time.time())
+    next_rot = int(shop_meta_get("next_rotation") or 0)
+    if now < next_rot and db.execute("SELECT COUNT(*) c FROM shop_stock").fetchone()["c"] > 0:
+        return
+    # Обычные статусы за 125
+    common = [s for s in STATUS_CATALOG if s[2] == 125]
+    random.shuffle(common)
+    picks = common[:SHOP_SLOTS]
+    db.execute("DELETE FROM shop_stock")
+    for i, (name, emoji, price, _) in enumerate(picks):
+        db.execute(
+            "INSERT INTO shop_stock (slot, status_name, status_emoji, price, is_limited, available_until) VALUES (?,?,?,?,0,0)",
+            (i, name, emoji, price),
+        )
+    # Следующая ротация — сегодня 19:00 МСК или завтра 19:00
+    now_dt = now_msk()
+    target = now_dt.replace(hour=19, minute=0, second=0, microsecond=0)
+    if now_dt >= target:
+        target += timedelta(days=1)
+    shop_meta_set("next_rotation", int(target.timestamp()))
+    db.commit()
+
+
+def limited_rainbow_active():
+    return int(time.time()) < RAINBOW_DEADLINE
+
+
+async def shop_cmd(update, context):
+    user = update.effective_user
+    register_user(user)
+    row = get_user(user)
+    shop_rotate_if_needed()
+
+    lines = ["🛒 МАГАЗИН GARDENVIEW", ""]
+    kb_rows = []
+
+    if limited_rainbow_active():
+        r = STATUS_BY_NAME["РАДУГА-ТАЙМ"]
+        left = RAINBOW_DEADLINE - int(time.time())
+        d = left // 86400
+        h = (left % 86400) // 3600
+        m = (left % 3600) // 60
+        lines.append("🌟 УНИКАЛЬНОЕ ПРЕДЛОЖЕНИЕ")
+        lines.append(f"{r[1]} {r[0]}")
+        lines.append(f"🎞️ {r[2]} | ⏳ Осталось {d}дн. {h}ч. {m:02d}мин.")
+        kb_rows.append([InlineKeyboardButton(
+            f"{r[1]} КУПИТЬ (600)", callback_data=f"shop_buy:РАДУГА-ТАЙМ")]
+        )
+        lines.append("")
+
+    lines.append("🛍️ Обычные статусы (ротация каждые 24ч в 19:00 МСК):")
+    stock = db.execute("SELECT * FROM shop_stock ORDER BY slot").fetchall()
+    for s in stock:
+        lines.append(f"{s['status_emoji']} {s['status_name']} — {s['price']} 🎞️")
+        kb_rows.append([InlineKeyboardButton(
+            f"{s['status_emoji']} {s['status_name']} ({s['price']})",
+            callback_data=f"shop_buy:{s['status_name']}")]
+        )
+
+    lines.append("")
+    lines.append(f"💎 DANDY PREMIUM — {PREMIUM_PRICE} 🎞️ / 30дн. (купить в редакторе профиля)")
+    lines.append(f"🎞️ У тебя: {row['tapes']} кассет")
+
+    nxt = int(shop_meta_get("next_rotation") or 0)
+    if nxt:
+        dt = datetime.fromtimestamp(nxt, MSK)
+        lines.append(f"⏰ Следующая ротация: {dt.strftime('%d.%m %H:%M')} МСК")
+
+    await update.effective_message.reply_text(
+        "\n".join(lines),
+        reply_markup=InlineKeyboardMarkup(kb_rows) if kb_rows else None,
+    )
+
+
+async def shop_buy_callback(update, context):
+    q = update.callback_query
+    data = q.data or ""
+    if not data.startswith("shop_buy:"):
+        return await q.answer()
+    name = data.split(":", 1)[1]
+    s = STATUS_BY_NAME.get(name)
+    if not s:
+        return await q.answer("Статус не найден.", show_alert=True)
+    if name == "РАДУГА-ТАЙМ" and not limited_rainbow_active():
+        return await q.answer("Предложение закончилось.", show_alert=True)
+    row = get_user(q.from_user)
+    if user_owns_status(q.from_user.id, name):
+        set_active_status(q.from_user.id, name)
+        return await q.answer("Активирован!", show_alert=True)
+    if (row["tapes"] or 0) < s[2]:
+        return await q.answer(f"❌ Нужно {s[2]} кассет.", show_alert=True)
+    db.execute("UPDATE users SET tapes=tapes-? WHERE user_id=?", (s[2], q.from_user.id))
+    db.commit()
+    grant_status(q.from_user.id, name)
+    set_active_status(q.from_user.id, name)
+    await q.answer(f"✅ Куплен статус «{name}»!", show_alert=True)
+    try: await q.message.edit_text(f"✅ Статус {s[1]} {name} активирован!")
+    except: pass
+
+
+# ==========================================
+# GIFTSHOP
+# ==========================================
+
+GIFT_STATUSES = [
+    ("ПРЕДСКАЗАТЕЛЬ", "🥠", 25),
+    ("ИМБИРНАЯ ПЕЧЕНЬКА", "🍪", 50),
+    ("ЛЕДОВИТЫЙ", "🧊", 50),
+    ("ТУСОВЩИК", "🎊", 50),
+]
+GIFT_ROTATION_SEC = 12 * 3600
+
+
+def giftshop_meta_get(key):
+    r = db.execute("SELECT value FROM giftshop_meta WHERE key=?", (key,)).fetchone()
+    return r["value"] if r else None
+
+
+def giftshop_meta_set(key, value):
+    db.execute("INSERT INTO giftshop_meta (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
+    db.commit()
+
+
+def giftshop_rotate_if_needed():
+    now = int(time.time())
+    next_rot = int(giftshop_meta_get("next_rotation") or 0)
+    if now < next_rot and db.execute("SELECT COUNT(*) c FROM giftshop_stock").fetchone()["c"] > 0:
+        return
+    picks = random.sample(GIFT_STATUSES, 2)
+    db.execute("DELETE FROM giftshop_stock")
+    for i, (name, emoji, price) in enumerate(picks):
+        db.execute(
+            "INSERT INTO giftshop_stock (slot, status_name, status_emoji, price, is_status) VALUES (?,?,?,?,1)",
+            (i, name, emoji, price),
+        )
+    # Следующая ротация: 7:00 или 19:00 МСК
+    now_dt = now_msk()
+    h = now_dt.hour
+    if h < 7:
+        target = now_dt.replace(hour=7, minute=0, second=0, microsecond=0)
+    elif h < 19:
+        target = now_dt.replace(hour=19, minute=0, second=0, microsecond=0)
+    else:
+        target = (now_dt + timedelta(days=1)).replace(hour=7, minute=0, second=0, microsecond=0)
+    giftshop_meta_set("next_rotation", int(target.timestamp()))
+    db.commit()
+
+
+async def giftshop_cmd(update, context):
+    user = update.effective_user
+    register_user(user)
+    row = get_user(user)
+    giftshop_rotate_if_needed()
+
+    lines = ["🎁 МАГАЗИН ПОДАРКОВ", ""]
+    kb_rows = []
+
+    lines.append("🌟 Уникальные статусы (ротация каждые 12ч: 7:00 и 19:00 МСК):")
+    stock = db.execute("SELECT * FROM giftshop_stock WHERE is_status=1 ORDER BY slot").fetchall()
+    for s in stock:
+        lines.append(f"{s['status_emoji']} {s['status_name']} — {s['price']} 🔴")
+        kb_rows.append([InlineKeyboardButton(
+            f"{s['status_emoji']} {s['status_name']} ({s['price']}🔴)",
+            callback_data=f"gift_buy_status:{s['status_name']}")
+        ])
+
+    lines.append("")
+    lines.append("🎁 ПОДАРКИ")
+    lines.append("🎁 1250 КАССЕТ — 500 🔴")
+    lines.append("   (можно подарить другому юзеру)")
+    kb_rows.append([InlineKeyboardButton("🎁 1250 КАССЕТ (500🔴)", callback_data="gift_buy_tapes")])
+
+    lines.append("")
+    lines.append(f"🔴 У тебя: {row['toys'] or 0} игрушек")
+    nxt = int(giftshop_meta_get("next_rotation") or 0)
+    if nxt:
+        dt = datetime.fromtimestamp(nxt, MSK)
+        lines.append(f"⏰ Следующий ресток: {dt.strftime('%d.%m %H:%M')} МСК")
+
+    await update.effective_message.reply_text(
+        "\n".join(lines),
+        reply_markup=InlineKeyboardMarkup(kb_rows) if kb_rows else None,
+    )
+
+
+async def giftshop_callback(update, context):
+    q = update.callback_query
+    data = q.data or ""
+
+    if data.startswith("gift_buy_status:"):
+        name = data.split(":", 1)[1]
+        s = next((g for g in GIFT_STATUSES if g[0] == name), None)
+        if not s:
+            return await q.answer("Не найдено.", show_alert=True)
+        row = get_user(q.from_user)
+        if user_owns_status(q.from_user.id, name):
+            set_active_status(q.from_user.id, name)
+            return await q.answer("Активирован!", show_alert=True)
+        if (row["toys"] or 0) < s[2]:
+            return await q.answer(f"❌ Нужно {s[2]} 🔴.", show_alert=True)
+        db.execute("UPDATE users SET toys=toys-? WHERE user_id=?", (s[2], q.from_user.id))
+        db.commit()
+        grant_status(q.from_user.id, name)
+        set_active_status(q.from_user.id, name)
+        await q.answer(f"✅ Куплен статус «{name}»!", show_alert=True)
+        return
+
+    if data == "gift_buy_tapes":
+        row = get_user(q.from_user)
+        if (row["toys"] or 0) < 500:
+            return await q.answer("❌ Нужно 500 🔴.", show_alert=True)
+        context.user_data["gift_awaiting_target"] = True
+        await q.answer()
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("⏭️ Пропустить (себе)", callback_data="gift_skip")]])
+        await q.message.reply_text(
+            "🎁 Отправь @username получателя подарка,\n"
+            "или нажми «Пропустить» — кассеты придут тебе.",
+            reply_markup=kb,
+        )
+        return
+
+    if data == "gift_skip":
+        row = get_user(q.from_user)
+        if (row["toys"] or 0) < 500:
+            return await q.answer("❌ Нужно 500 🔴.", show_alert=True)
+        db.execute("UPDATE users SET toys=toys-500, tapes=tapes+1250 WHERE user_id=?", (q.from_user.id,))
+        db.commit()
+        context.user_data["gift_awaiting_target"] = False
+        try: await q.message.edit_text("🎁 Ты получил 1250 🎞️ кассет!")
+        except: pass
+        return await q.answer("Получено!")
+
+    await q.answer()
+
+
+async def gift_target_input(update, context):
+    if not context.user_data.get("gift_awaiting_target"): return False
+    if update.effective_chat.type != "private": return False
+    msg = update.effective_message
+    text = (msg.text or "").strip()
+    if not text.startswith("@"): return False
+    uname = text.lstrip("@").lower()
+    target = db.execute("SELECT * FROM users WHERE LOWER(username)=?", (uname,)).fetchone()
+    if not target:
+        await msg.reply_text("❌ Пользователь не найден.")
+        return True
+    sender = get_user(update.effective_user)
+    if (sender["toys"] or 0) < 500:
+        await msg.reply_text("❌ Нужно 500 🔴.")
+        context.user_data["gift_awaiting_target"] = False
+        return True
+    db.execute("UPDATE users SET toys=toys-500 WHERE user_id=?", (update.effective_user.id,))
+    db.execute("UPDATE users SET tapes=tapes+1250 WHERE user_id=?", (target["user_id"],))
+    db.commit()
+    context.user_data["gift_awaiting_target"] = False
+    await msg.reply_text(f"🎁 Подарок отправлен {display_name(target)}: 1250 🎞️!")
+    try:
+        await context.bot.send_message(
+            target["user_id"],
+            f"🎁 ВАМ ПОДАРОК!\n\n{display_name(sender)} отправил вам 1250 🎞️ кассет!",
+        )
+    except Exception: pass
+    return True
+
+
+# ==========================================
+# ADVENT CALENDAR
+# ==========================================
+
+ADVENT = {
+    3: ("toys", 50),
+    4: ("toys", 25),
+    5: ("status", "БЕЗДЕЛУШКА"),
+    6: ("toys", 25),
+    7: ("boost", 24),
+    8: ("tapes", 100),
+    9: ("toys", 25),
+    10: ("status", "ИСПОРЧЕННЫЙ ПОДАРОК"),
+    11: ("boost", 24),
+    12: ("toys", 50),
+    13: ("rep", 5),
+    14: ("toys", 50),  # ДОПУЩЕНИЕ: "ЧТО В МЕШОЧКЕ?" = 50 игрушек
+    15: ("toys", 125),
+    16: ("tapes", 100),
+    17: ("toys", 50),
+    18: ("boost", 24),
+    19: ("rep", 10),
+    20: ("x3", 24),
+    21: ("toys", 50),
+    22: ("tapes", 200),
+    23: ("toys", 75),
+    24: ("status", "ИДЕАЛЬНОЕ РОЖДЕСТВО"),
+    25: ("boost", 24),
+    26: ("toys", 50),
+    27: ("tapes", 100),
+    28: ("x3", 24),
+    29: ("toys", 25),
+    30: ("tapes_plus_toys", (500, 100)),
+    31: ("status", "НОВЫЙ 2027"),
+}
+
+
+async def advent_cmd(update, context):
+    user = update.effective_user
+    register_user(user)
+    today = now_msk()
+    if today.month != 12 or not (3 <= today.day <= 31):
+        await update.effective_message.reply_text(
+            "📅 Адвент-календарь доступен с 3 по 31 декабря!"
+        )
+        return
+    row = get_user(user)
+    day_key = f"2026-12-{today.day:02d}"
+    if row["advent_last"] == day_key:
+        await update.effective_message.reply_text(
+            "📅 Ты уже забрал награду за сегодня!\nВозвращайся завтра."
+        )
+        return
+    reward = ADVENT.get(today.day)
+    if not reward:
+        await update.effective_message.reply_text("📅 Сегодня награды нет.")
+        return
+
+    kind = reward[0]
+    val = reward[1]
+    lines = [f"📅 Адвент-календарь — {today.day} декабря!", ""]
+
+    if kind == "toys":
+        db.execute("UPDATE users SET toys=toys+? WHERE user_id=?", (val, user.id))
+        lines.append(f"🎁 Ты получил: +{val} 🔴 игрушек!")
+    elif kind == "tapes":
+        db.execute("UPDATE users SET tapes=tapes+? WHERE user_id=?", (val, user.id))
+        lines.append(f"🎁 Ты получил: +{val} 🎞️ кассет!")
+    elif kind == "rep":
+        nr = min(REP_MAX, (row["reputation"] or 0) + val)
+        db.execute("UPDATE users SET reputation=? WHERE user_id=?", (nr, user.id))
+        lines.append(f"🎁 Ты получил: +{val} 🌟 репутации!")
+    elif kind == "status":
+        grant_status(user.id, val)
+        set_active_status(user.id, val)
+        s = STATUS_BY_NAME[val]
+        lines.append(f"🎁 Ты получил статус: {s[1]} {val}!")
+    elif kind == "boost":
+        until = int(time.time()) + val * 3600
+        db.execute("UPDATE users SET farm_boost_until=? WHERE user_id=?", (until, user.id))
+        lines.append(f"🎁 Бонус фермы на {val}ч! Ферма раз в 1 час.")
+    elif kind == "x3":
+        until = int(time.time()) + val * 3600
+        db.execute("UPDATE users SET farm_x3_until=? WHERE user_id=?", (until, user.id))
+        lines.append(f"🎁 Х3 кассеты на {val}ч!")
+    elif kind == "tapes_plus_toys":
+        t, toy = val
+        db.execute("UPDATE users SET tapes=tapes+?, toys=toys+? WHERE user_id=?", (t, toy, user.id))
+        lines.append(f"🎁 Ты получил: +{t} 🎞️ и +{toy} 🔴!")
+
+    db.execute("UPDATE users SET advent_last=? WHERE user_id=?", (day_key, user.id))
+    db.commit()
+    await update.effective_message.reply_text("\n".join(lines))
+
+
+# ==========================================
+# НГ-ИВЕНТ (счётчик сообщений)
+# ==========================================
+
+async def ng_event_counter(update, context):
+    msg = update.effective_message
+    user = update.effective_user
+    if not user or user.is_bot: return
+    if msg.chat.type not in ("group", "supergroup"): return
+    row = get_user(user)
+    today = now_msk().strftime("%Y-%m-%d")
+    if row["toys_day"] != today:
+        db.execute("UPDATE users SET toys_day=?, toys_today=0 WHERE user_id=?", (today, user.id))
+        db.commit()
+        row = get_user(user)
+    counter = (row["msg_counter"] or 0) + 1
+    if counter >= 10:
+        counter = 0
+        if (row["toys_today"] or 0) < 50:
+            db.execute(
+                "UPDATE users SET toys=toys+5, toys_today=toys_today+5 WHERE user_id=?",
+                (user.id,),
+            )
+            db.commit()
+            try:
+                await update.effective_message.reply_text(
+                    f"🎄 ЦЕЛЬ ДОСТИГНУТА! Вот несколько елочных игрушек, "
+                    f"потрать их куда хочешь!\n\n+5 🔴\n\n"
+                    f"✅ Отыграй еще 10 сообщений, чтобы получить свои безделушки!"
+                )
+            except Exception: pass
+        else:
+            db.execute("UPDATE users SET msg_counter=0 WHERE user_id=?", (user.id,))
+            db.commit()
+            return
+    db.execute("UPDATE users SET msg_counter=? WHERE user_id=?", (counter, user.id))
+    db.commit()
+
+
+# ==========================================
+# GIVEAWAY (сокращённо — из прошлой версии)
+# ==========================================
+
+BUTTON_COLORS = ["⚪", "🟢", "🔴", "🔵", "🟡", "🟣", "🟠"]
+
+
+def gw_get(gw_id):
+    return db.execute("SELECT * FROM giveaways WHERE id=?", (gw_id,)).fetchone()
+
+
+def gw_draft_text(draft):
+    lines = ["🎉 Настройка розыгрыша", ""]
+    lines.append(f"📌 Название: {draft.get('title') or '—'}")
+    lines.append(f"📝 Описание: {draft.get('description') or '—'}")
+    lines.append(f"🖼️ Баннер: {'есть' if draft.get('banner_file_id') else '—'}")
+    lines.append(f"🔘 Кнопка: {draft.get('button_color', '⚪')} {draft.get('button_text', 'УЧАСТВУЮ')}")
+    et = draft.get("end_type")
+    if et == "time":
+        lines.append(f"⏰ Итоги: по времени ({fmt_duration(draft.get('end_time', 0))})")
+    elif et == "count":
+        lines.append(f"👥 Итоги: по количеству ({draft.get('end_count', 0)} участников)")
+    else:
+        lines.append("⏰ Итоги: —")
+    if draft.get("entry_type") == "ticket":
+        lines.append(f"🎟️ Участие: по билетам (цена {draft.get('ticket_price', 0)}, макс {draft.get('ticket_max', 0)})")
+    else:
+        lines.append("🆓 Участие: просто кнопка")
+    return "\n".join(lines)
+
+
+async def gw_start(update, context):
+    user = update.effective_user
+    if not is_admin(user.id): return
+    if update.effective_chat.type != "private":
+        await update.effective_message.reply_text("❌ Только в ЛС.")
+        return
+    context.user_data["gw_draft"] = {"creator_id": user.id, "button_text": "УЧАСТВУЮ", "button_color": "⚪"}
+    context.user_data["gw_state"] = "title"
+    await update.effective_message.reply_text(
+        "🎉 Создание розыгрыша\n\nШаг 1/6 — НАЗВАНИЕ.\n\n/cancel — отменить."
+    )
+
+
+async def gw_cancel(update, context):
+    if not is_admin(update.effective_user.id): return
+    if context.user_data.get("gw_state") or context.user_data.get("gw_draft"):
+        context.user_data.pop("gw_state", None)
+        context.user_data.pop("gw_draft", None)
+        await update.effective_message.reply_text("❌ Отменено.")
+    else:
+        await update.effective_message.reply_text("Нечего отменять.")
+
+
+async def gw_ask_entry_type(msg):
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🆓 Просто кнопка", callback_data="gw:entry_free")],
+        [InlineKeyboardButton("🎟️ По билетам", callback_data="gw:entry_ticket")],
+    ])
+    await msg.reply_text("🎟️ Условия участия:", reply_markup=kb)
+
+
+async def gw_ask_button_color(msg):
+    rows, row = [], []
+    for c in BUTTON_COLORS:
+        row.append(InlineKeyboardButton(c, callback_data=f"gw:btncolor:{c}"))
+        if len(row) == 4:
+            rows.append(row); row = []
+    if row: rows.append(row)
+    await msg.reply_text("🎨 Цвет кнопки:", reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def gw_ask_end_type(msg):
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("⏰ По времени", callback_data="gw:end_time")],
+        [InlineKeyboardButton("👥 По кол-ву участников", callback_data="gw:end_count")],
+    ])
+    await msg.reply_text("⏰ Условия итогов:", reply_markup=kb)
+
+
+async def gw_finish_setup(msg, context):
+    draft = context.user_data.get("gw_draft")
+    context.user_data["gw_state"] = "publish"
+    await msg.reply_text(
+        gw_draft_text(draft) + "\n\n📤 Отправь @username или ID чата для публикации.\n"
+        "Для темы форума: `@чат/ТЕМА_ID` или `ID/ТЕМА_ID`."
+    )
+
+
+async def gw_text_input(update, context):
+    state = context.user_data.get("gw_state")
+    if not state: return False
+    if update.effective_chat.type != "private": return False
+    if not is_admin(update.effective_user.id): return False
+    msg = update.effective_message
+    text = (msg.text or "").strip()
+    if not text: return False
+    draft = context.user_data.get("gw_draft")
+    if not draft:
+        context.user_data.pop("gw_state", None)
+        return False
+
+    if state == "title":
+        draft["title"] = text[:100]
+        context.user_data["gw_state"] = "description"
+        await msg.reply_text("✅ Название.\n\nШаг 2/6 — ОПИСАНИЕ.")
+        return True
+    if state == "description":
+        draft["description"] = text[:1500]
+        context.user_data["gw_state"] = "banner"
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("⏭️ Пропустить", callback_data="gw:skip_banner")]])
+        await msg.reply_text("✅ Описание.\n\nШаг 3/6 — БАННЕР (фото) или пропусти.", reply_markup=kb)
+        return True
+    if state == "end_time":
+        sec = parse_duration(text)
+        if sec is None:
+            await msg.reply_text("❌ Формат: 30м, 2ч, 1д.")
+            return True
+        draft["end_type"] = "time"
+        draft["end_time"] = sec
+        context.user_data["gw_state"] = "entry_type"
+        await gw_ask_entry_type(msg)
+        return True
+    if state == "end_count":
+        if not text.isdigit() or int(text) < 1:
+            await msg.reply_text("❌ Число > 0.")
+            return True
+        draft["end_type"] = "count"
+        draft["end_count"] = int(text)
+        context.user_data["gw_state"] = "entry_type"
+        await gw_ask_entry_type(msg)
+        return True
+    if state == "ticket_price":
+        if not text.isdigit() or int(text) < 1:
+            await msg.reply_text("❌ Цена > 0.")
+            return True
+        draft["entry_type"] = "ticket"
+        draft["ticket_price"] = int(text)
+        context.user_data["gw_state"] = "ticket_max"
+        await msg.reply_text("🎟️ Шаг 5/6 — макс. билетов на человека (0 = ∞).")
+        return True
+    if state == "ticket_max":
+        if not text.isdigit():
+            await msg.reply_text("❌ Число.")
+            return True
+        draft["ticket_max"] = int(text)
+        context.user_data["gw_state"] = "button_text"
+        await msg.reply_text("🔘 Шаг 6/6 — НАДПИСЬ кнопки.")
+        return True
+    if state == "button_text":
+        draft["button_text"] = text[:32]
+        context.user_data["gw_state"] = "button_color"
+        await gw_ask_button_color(msg)
+        return True
+    if state == "publish":
+        target = text.lstrip("@")
+        thread_id = 0
+        if "/" in target:
+            parts = target.split("/", 1)
+            target = parts[0]
+            try: thread_id = int(parts[1])
+            except: thread_id = 0
+        try:
+            if target.lstrip("-").isdigit():
+                chat = await context.bot.get_chat(int(target))
+            else:
+                chat = await context.bot.get_chat(f"@{target}")
+        except Exception as e:
+            await msg.reply_text(f"❌ Не найден чат: {e}")
+            return True
+        await gw_publish(context, msg, chat.id, thread_id)
+        return True
+    return False
+
+
+async def gw_callback(update, context):
+    q = update.callback_query
+    data = q.data or ""
+    if not is_admin(q.from_user.id):
+        return await q.answer()
+    if q.message.chat.type != "private":
+        return await q.answer("Только в ЛС.", show_alert=True)
+    draft = context.user_data.get("gw_draft")
+    if data == "gw:skip_banner":
+        if not draft: return await q.answer()
+        draft["banner_file_id"] = None
+        await q.answer("Пропущено")
+        context.user_data["gw_state"] = "end_type"
+        await gw_ask_end_type(q.message)
+        return
+    if data == "gw:end_time":
+        context.user_data["gw_state"] = "end_time"
+        await q.answer()
+        await q.message.reply_text("⏰ Через сколько завершить? (30м/2ч/1д)")
+        return
+    if data == "gw:end_count":
+        context.user_data["gw_state"] = "end_count"
+        await q.answer()
+        await q.message.reply_text("👥 Сколько участников для итогов?")
+        return
+    if data == "gw:entry_free":
+        draft["entry_type"] = "free"
+        draft["ticket_price"] = 0
+        draft["ticket_max"] = 0
+        context.user_data["gw_state"] = "button_text"
+        await q.answer()
+        await q.message.reply_text("🔘 НАДПИСЬ кнопки:")
+        return
+    if data == "gw:entry_ticket":
+        context.user_data["gw_state"] = "ticket_price"
+        await q.answer()
+        await q.message.reply_text("🎟️ Цена билета (в кассетах):")
+        return
+    if data.startswith("gw:btncolor:"):
+        color = data.split(":", 2)[2]
+        if color in BUTTON_COLORS and draft:
+            draft["button_color"] = color
+        await q.answer(f"{color}")
+        await gw_finish_setup(q.message, context)
+        return
+    await q.answer()
+
+
+async def gw_photo_input(update, context):
+    if context.user_data.get("gw_state") != "banner": return
+    if update.effective_chat.type != "private": return
+    if not is_admin(update.effective_user.id): return
+    msg = update.effective_message
+    if not msg.photo: return
+    draft = context.user_data.get("gw_draft")
+    if not draft: return
+    draft["banner_file_id"] = msg.photo[-1].file_id
+    context.user_data["gw_state"] = "end_type"
+    await msg.reply_text("✅ Баннер.")
+    await gw_ask_end_type(msg)
+
+
+async def gw_publish(context, msg, chat_id, thread_id=0):
+    draft = context.user_data.get("gw_draft")
+    if not draft: return
+    title = draft.get("title", "Розыгрыш")
+    desc = draft.get("description", "")
+    banner = draft.get("banner_file_id")
+    btn_text = f"{draft.get('button_color', '⚪')} {draft.get('button_text', 'УЧАСТВУЮ')}".strip()
+    end_type = draft.get("end_type")
+    end_time = draft.get("end_time", 0)
+    end_count = draft.get("end_count", 0)
+    entry_type = draft.get("entry_type", "free")
+    ticket_price = draft.get("ticket_price", 0)
+    ticket_max = draft.get("ticket_max", 0)
+    now = int(time.time())
+    end_ts = now + end_time if end_type == "time" else 0
+    db.execute("""
+        INSERT INTO giveaways
+        (creator_id,title,description,banner_file_id,button_text,button_color,
+         end_type,end_time,end_count,entry_type,ticket_price,ticket_max,
+         status,created_at,thread_id)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'active',?,?)
+    """, (draft.get("creator_id"), title, desc, banner,
+          draft.get("button_text", "УЧАСТВУЮ"), draft.get("button_color", "⚪"),
+          end_type, end_ts, end_count, entry_type, ticket_price, ticket_max, now, thread_id))
+    db.commit()
+    gw_id = db.execute("SELECT last_insert_rowid() AS id").fetchone()["id"]
+    text = f"🎉 <b>{title}</b>\n\n{desc}\n\n"
+    if entry_type == "ticket":
+        text += f"🎟️ Билет: {ticket_price} кассет (макс {ticket_max or '∞'})"
+    else:
+        text += "🆓 Участие бесплатное (1 шанс)"
+    if end_type == "time":
+        text += f"\n⏰ Итоги через: {fmt_duration(end_time)}"
+    elif end_type == "count":
+        text += f"\n👥 Итоги при {end_count} участниках"
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton(btn_text, callback_data=f"gw_join:{gw_id}")]])
+    try:
+        kwargs = {"chat_id": chat_id, "reply_markup": kb}
+        if thread_id:
+            kwargs["message_thread_id"] = thread_id
+        if banner:
+            sent = await context.bot.send_photo(photo=banner, caption=text, parse_mode="HTML", **kwargs)
+        else:
+            sent = await context.bot.send_message(text=text, parse_mode="HTML", **kwargs)
+    except Exception as e:
+        await msg.reply_text(f"❌ Не удалось: {e}")
+        return
+    db.execute("UPDATE giveaways SET chat_id=?, message_id=? WHERE id=?", (sent.chat_id, sent.message_id, gw_id))
+    db.commit()
+    context.user_data.pop("gw_state", None)
+    context.user_data.pop("gw_draft", None)
+    await msg.reply_text(f"✅ Розыгрыш #{gw_id} опубликован в {sent.chat_id}.")
+    if end_type == "time" and end_ts > now:
+        asyncio.create_task(delayed_finish(context.bot, gw_id, end_ts - now))
+
+
+async def gw_join_callback(update, context):
+    q = update.callback_query
+    data = q.data or ""
+    if not data.startswith("gw_join:"): return
+    try: gw_id = int(data.split(":", 1)[1])
+    except: return await q.answer("Ошибка.", show_alert=True)
+    gw = gw_get(gw_id)
+    if not gw or gw["status"] != "active":
+        return await q.answer("Завершён.", show_alert=True)
+    user = q.from_user
+    register_user(user)
+    existing = db.execute("SELECT * FROM giveaway_entries WHERE giveaway_id=? AND user_id=?", (gw_id, user.id)).fetchone()
+    if gw["entry_type"] == "free":
+        if existing:
+            return await q.answer("Уже участвуешь!", show_alert=True)
+        db.execute("INSERT INTO giveaway_entries (giveaway_id,user_id,tickets,created_at) VALUES (?,?,1,?)",
+                   (gw_id, user.id, int(time.time())))
+        db.commit()
+        await q.answer("✅ Участвуешь!", show_alert=True)
+        await maybe_finish_by_count(context.bot, gw_id)
+        return
+    price = gw["ticket_price"] or 0
+    max_t = gw["ticket_max"] or 0
+    cur = existing["tickets"] if existing else 0
+    if max_t and cur >= max_t:
+        return await q.answer(f"❌ Максимум {max_t}.", show_alert=True)
+    row = get_user(user)
+    if (row["tapes"] or 0) < price:
+        return await q.answer(f"❌ Нужно {price} кассет.", show_alert=True)
+    db.execute("UPDATE users SET tapes=tapes-? WHERE user_id=?", (price, user.id))
+    if existing:
+        db.execute("UPDATE giveaway_entries SET tickets=tickets+1 WHERE id=?", (existing["id"],))
+    else:
+        db.execute("INSERT INTO giveaway_entries (giveaway_id,user_id,tickets,created_at) VALUES (?,?,1,?)",
+                   (gw_id, user.id, int(time.time())))
+    db.commit()
+    await q.answer(f"🎟️ Билет #{cur+1}! Осталось: {(row['tapes'] or 0)-price}", show_alert=True)
+    await maybe_finish_by_count(context.bot, gw_id)
+
+
+async def maybe_finish_by_count(bot, gw_id):
+    gw = gw_get(gw_id)
+    if not gw or gw["status"] != "active" or gw["end_type"] != "count": return
+    entries = db.execute("SELECT * FROM giveaway_entries WHERE giveaway_id=?", (gw_id,)).fetchall()
+    if len(entries) >= (gw["end_count"] or 0):
+        await finish_giveaway(bot, gw_id)
+
+
+async def delayed_finish(bot, gw_id, delay):
+    try:
+        await asyncio.sleep(delay)
+        await finish_giveaway(bot, gw_id)
+    except Exception as e:
+        logger.warning(f"delayed_finish: {e}")
+
+
+async def finish_giveaway(bot, gw_id):
+    gw = gw_get(gw_id)
+    if not gw or gw["status"] != "active": return
+    entries = db.execute("SELECT * FROM giveaway_entries WHERE giveaway_id=?", (gw_id,)).fetchall()
+    if not entries:
+        db.execute("UPDATE giveaways SET status='finished', winner_id=0 WHERE id=?", (gw_id,))
+        db.commit()
+        try:
+            await bot.send_message(gw["chat_id"], f"🎉 «{gw['title']}» завершён!\n\n😔 Участников не было.")
+        except Exception: pass
+        return
+    total = sum(e["tickets"] for e in entries)
+    r = random.randint(1, total)
+    cum = 0
+    winner = entries[0]
+    for e in entries:
+        cum += e["tickets"]
+        if r <= cum:
+            winner = e; break
+    db.execute("UPDATE giveaways SET status='finished', winner_id=? WHERE id=?", (winner["user_id"], gw_id))
+    db.commit()
+    wr = get_user_by_id(winner["user_id"])
+    wname = display_name(wr) if wr else f"ID {winner['user_id']}"
+    text = (f"🎉 «{gw['title']}» завершён!\n\n"
+            f"🏆 Победитель: {wname}\n"
+            f"🎟️ Билетов: {winner['tickets']}\n"
+            f"👥 Участников: {len(entries)}, билетов: {total}")
+    try:
+        if gw["message_id"]:
+            await bot.edit_message_reply_markup(chat_id=gw["chat_id"], message_id=gw["message_id"], reply_markup=None)
+    except Exception: pass
+    try:
+        await bot.send_message(gw["chat_id"], text)
+    except Exception as e:
+        logger.warning(f"finish gw: {e}")
+
+
+# ==========================================
+# TEXT ROUTER
+# ==========================================
+
+TEXT_COMMANDS = {
+    "ферма": "tapes", "фарм": "tapes", "кассеты": "tapes",
+    "мой профиль": "my_profile",
+    "профиль": "profile",
+    "правила": "rules",
+    "старт": "start", "начать": "start",
+    "редактировать профиль": "edit_profile", "изменить профиль": "edit_profile",
+    "отношения": "relationships",
+    "развод": "breakup", "расстаться": "breakup",
+    "завершить отношения": "breakup", "разорвать отношения": "breakup",
+    "+реп": "reputation", "реп": "reputation",
+    "розыгрыш": "giveaway",
+    "магазин": "shop", "shop": "shop",
+    "ивент": "giftshop", "giftshop": "giftshop",
+    "адвент": "advent", "advent": "advent", "календарь": "advent",
+}
+
+
+async def text_router(update, context):
+    msg = update.effective_message
+    if not msg or not msg.text: return
+    user = update.effective_user
+    if user: register_user(user)
+
+    # Счётчик НГ-ивента
+    await ng_event_counter(update, context)
+
+    if context.user_data.get("gift_awaiting_target"):
+        if await gift_target_input(update, context):
+            return
+
+    if context.user_data.get("gw_state"):
+        if await gw_text_input(update, context):
+            return
+
+    if context.user_data.get("editing_field"):
+        if await edit_text_input(update, context):
+            return
+
+    raw = msg.text.strip()
+    lower = raw.lower()
+    first_word = lower.split()[0] if lower.split() else ""
+
+    if is_admin(user.id) and first_word in PUNISHMENT_KEYWORDS:
+        await punishment_handler(update, context); return
+    if is_admin(user.id) and (lower.startswith("роль") or lower.startswith("/setrole")):
+        await setrole(update, context); return
+
+    for action in RP_ACTIONS:
+        if lower == action or lower.startswith(action + " "):
+            await rp_handler(update, context, action); return
+
+    if lower.startswith("профиль ") and len(raw.split()) >= 2:
+        if raw.split(maxsplit=1)[1].strip().startswith("@"):
+            await profile_cmd(update, context); return
+
+    handler_name = TEXT_COMMANDS.get(lower)
+    if handler_name:
+        await HANDLERS[handler_name](update, context)
+
+
+async def cancel_cmd(update, context):
+    await gw_cancel(update, context)
+
+
+# ==========================================
+# PHOTO ROUTER
+# ==========================================
+
+async def photo_router(update, context):
+    if context.user_data.get("gw_state") == "banner":
+        await gw_photo_input(update, context); return
+    if context.user_data.get("awaiting_photo"):
+        await edit_photo_input(update, context); return
+
+
+# ==========================================
+# ERROR
+# ==========================================
+
+async def error_handler(update, context):
+    logger.error("Handler error:", exc_info=context.error)
+
+
+# ==========================================
+# POST INIT
+# ==========================================
+
+async def post_init(app):
+    await cache_bot_username(app)
+    now = int(time.time())
+    rows = db.execute("SELECT * FROM giveaways WHERE status='active' AND end_type='time'").fetchall()
+    for row in rows:
+        if row["end_time"] <= now:
+            try: await finish_giveaway(app.bot, row["id"])
+            except Exception as e: logger.warning(f"restore: {e}")
+        else:
+            asyncio.create_task(delayed_finish(app.bot, row["id"], row["end_time"] - now))
+
+
+# ==========================================
+# HANDLERS MAP
+# ==========================================
+
+HANDLERS = {
+    "tapes": tapes, "my_profile": my_profile, "profile": profile_cmd,
+    "rules": rules, "start": start, "edit_profile": edit_profile_command,
+    "relationships": relationships, "breakup": breakup,
+    "reputation": reputation, "giveaway": gw_start,
+    "shop": shop_cmd, "giftshop": giftshop_cmd, "advent": advent_cmd,
+}
+
+
+# ==========================================
+# MAIN
+# ==========================================
+
+def main():
+    if not TOKEN:
+        raise RuntimeError("TOKEN environment variable is missing!")
+    app = Application.builder().token(TOKEN).post_init(post_init).build()
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("rules", rules))
+    app.add_handler(CommandHandler("tapes", tapes))
+    app.add_handler(CommandHandler("me", my_profile))
+    app.add_handler(CommandHandler("profile", profile_cmd))
+    app.add_handler(CommandHandler("setrules", setrules))
+    app.add_handler(CommandHandler("setrole", setrole))
+    app.add_handler(CommandHandler("cancel", cancel_cmd))
+    app.add_handler(CommandHandler("GiveAdmStatus", give_adm_status))
+    app.add_handler(CommandHandler("shop", shop_cmd))
+    app.add_handler(CommandHandler("giftshop", giftshop_cmd))
+    app.add_handler(CommandHandler("Advent", advent_cmd))
+    app.add_handler(CommandHandler("advent", advent_cmd))
+
+    app.add_handler(CallbackQueryHandler(edit_callback, pattern=r"^edit"))
+    app.add_handler(CallbackQueryHandler(relationship_callback, pattern=r"^rel_"))
+    app.add_handler(CallbackQueryHandler(gw_callback, pattern=r"^gw:"))
+    app.add_handler(CallbackQueryHandler(gw_join_callback, pattern=r"^gw_join:"))
+    app.add_handler(CallbackQueryHandler(shop_buy_callback, pattern=r"^shop_buy:"))
+    app.add_handler(CallbackQueryHandler(giftshop_callback, pattern=r"^gift_"))
+
+    app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, welcome))
+    app.add_handler(MessageHandler(filters.PHOTO, photo_router))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_router))
+
+    app.add_error_handler(error_handler)
+    logger.info("Gardenview Roleplay Bot is starting...")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()
